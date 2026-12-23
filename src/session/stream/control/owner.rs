@@ -12,6 +12,7 @@ use super::cursor;
 use super::extension::Extensions;
 use super::input::InputHandler;
 use super::launch_curtain::{LAUNCH_CURTAIN_MESSAGE, LaunchCurtain};
+use super::render_queue_lock::RenderQueueLock;
 use super::text_field::FocusedField;
 use super::{ControlStreamContext, FeedbackCommand};
 use crate::dvr::Dvr;
@@ -27,6 +28,9 @@ pub(crate) struct OwnerFeatures {
 	feedback_tx: mpsc::Sender<FeedbackCommand>,
 	input: Arc<InputHandler>,
 	extensions: Extensions,
+	video: VideoStreamHandle,
+	/// Times the frames for a device that reports its render queue.
+	render_queue_lock: RenderQueueLock,
 	/// The device's USB devices, which go with this stream.
 	usb: Option<UsbStream>,
 	dvr: Option<DvrMessages>,
@@ -57,12 +61,14 @@ impl OwnerFeatures {
 		Self {
 			extensions: Extensions::new(
 				feedback_tx.clone(),
-				video,
+				video.clone(),
 				compositor.clone(),
 				input.permissions(),
 				context.hdr.then_some(context.display_luminance),
 				commands,
 			),
+			video,
+			render_queue_lock: RenderQueueLock::new(context.render_queue_lock),
 			usb: (context.usb.as_ref()).map(|usb| usb.stream(input.device_tag(), feedback_tx.clone())),
 			dvr: dvr.map(|dvr| DvrMessages::new(dvr, feedback_tx.clone())),
 			quick_suspend: quick_suspend.map(SuspendMessages::new),
@@ -88,6 +94,21 @@ impl OwnerFeatures {
 	/// The device is gone: the session goes back to what the launch asked for.
 	pub(crate) fn left(&mut self) {
 		self.extensions.client_left();
+		if let Some(pacing) = self.render_queue_lock.reset() {
+			self.input.compositor().set_pacing(pacing);
+		}
+	}
+
+	/// The device reported its render queue.
+	pub(crate) fn render_queue_report(&mut self, event: &[u8]) {
+		let compositor = self.input.compositor();
+		let sent = self.video.counters().frames_sent();
+		if let Some(pacing) = self
+			.render_queue_lock
+			.report(event, compositor.rate_millihz(), sent, Instant::now())
+		{
+			compositor.set_pacing(pacing);
+		}
 	}
 
 	/// The HDR metadata of content that declares none: that of the device's display now.
@@ -123,6 +144,10 @@ impl OwnerFeatures {
 	/// Queue the messages about what changed in the session. `connected` is whether the device is
 	/// there: without it, the launch curtain waits.
 	pub(crate) fn poll(&mut self, connected: bool) {
+		let compositor = self.input.compositor();
+		if let Some(pacing) = self.render_queue_lock.poll(compositor.rate_millihz(), Instant::now()) {
+			compositor.set_pacing(pacing);
+		}
 		while let Some(copy) = next(&mut self.copies, || {}) {
 			if let Some(command) = self.extensions.copied(&copy) {
 				let _ = self.feedback_tx.try_send(command);

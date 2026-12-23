@@ -392,6 +392,7 @@ impl LaunchedSession {
 
 		let mut control_ctx = ControlStreamContext::new(&context, hdr_effective, capture_timing);
 		control_ctx.usb = usb;
+		control_ctx.render_queue_lock = settings.video.render_queue_lock();
 		control_ctx.sandbox_root = Some(application.suspender().root());
 		let controls = SessionControls {
 			launch_curtain: control_ctx.launch_curtain.clone(),

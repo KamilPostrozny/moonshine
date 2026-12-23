@@ -10,6 +10,7 @@ use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
+use crate::session::stream::control::render_queue_lock::PhaseLockParams;
 use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
 use crate::session::stream::{StartSignal, StartWaiter};
 use frame_hub::FrameHub;
@@ -129,6 +130,16 @@ pub struct VideoStreamConfig {
 	/// stream then carries HDR10+ data (HEVC and AV1), and Nightjar clients may pick Dolby Vision.
 	#[serde(default)]
 	pub dynamic_hdr: bool,
+
+	/// Whether to time the frames to the display of a client that reports its render queue (the
+	/// Aurora fork for the LG C1). The compositor's frame interval then changes by up to 0.32%, so
+	/// that frames arrive a steady margin before the display takes them. Other clients are not
+	/// affected.
+	pub phase_lock: bool,
+
+	/// The depth of the client's render queue, in frames, that `phase_lock` holds. Lower is less
+	/// latency, and less margin for a late frame. Values outside 0.8 to 3.0 are clamped.
+	pub phase_lock_target_rq: f64,
 }
 
 fn default_adaptive_bitrate() -> bool {
@@ -159,7 +170,27 @@ const MIN_PACKET_SIZE: usize = 200;
 /// buffers from the client's value, so an unbounded request could exhaust memory.
 const MAX_PACKET_SIZE: usize = 65_471;
 
+/// The default of [`VideoStreamConfig::phase_lock_target_rq`].
+const DEFAULT_PHASE_LOCK_TARGET_RQ: f64 = 1.15;
+
 impl VideoStreamConfig {
+	/// How to lock the frames to the display of a client that reports its render queue, if that is on.
+	pub(crate) fn render_queue_lock(&self) -> Option<PhaseLockParams> {
+		let mut target = self.phase_lock_target_rq;
+		if !(0.8..=3.0).contains(&target) {
+			target = if target.is_nan() {
+				DEFAULT_PHASE_LOCK_TARGET_RQ
+			} else {
+				target.clamp(0.8, 3.0)
+			};
+			tracing::warn!(
+				"stream.video.phase_lock_target_rq = {} is not between 0.8 and 3.0, using {target}.",
+				self.phase_lock_target_rq
+			);
+		}
+		self.phase_lock.then(|| PhaseLockParams::with_target_rq(target))
+	}
+
 	/// Whether a negotiated packet size is safe to packetize with.
 	pub(crate) fn valid_packet_size(size: usize) -> bool {
 		(MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&size)
@@ -197,6 +228,8 @@ impl Default for VideoStreamConfig {
 			rate_control: RateControlMode::default(),
 			adaptive_bitrate: true,
 			dynamic_hdr: false,
+			phase_lock: true,
+			phase_lock_target_rq: DEFAULT_PHASE_LOCK_TARGET_RQ,
 		}
 	}
 }
@@ -1366,6 +1399,20 @@ mod tests {
 		// The largest bitrate a client can ask for doesn't overflow.
 		let largest = u32::MAX as usize;
 		assert!(video_bitrate_within(largest, 0, 0) < largest);
+	}
+
+	#[test]
+	fn the_render_queue_lock_is_on_and_its_target_is_clamped() {
+		let target = |config: &str| {
+			let config: VideoStreamConfig = toml::from_str(config).unwrap();
+			config.render_queue_lock().map(|params| params.target_rq)
+		};
+		assert_eq!(target(""), Some(DEFAULT_PHASE_LOCK_TARGET_RQ));
+		assert_eq!(target("phase_lock = false"), None);
+		assert_eq!(target("phase_lock_target_rq = 1.5"), Some(1.5));
+		assert_eq!(target("phase_lock_target_rq = 0.1"), Some(0.8));
+		assert_eq!(target("phase_lock_target_rq = 9"), Some(3.0));
+		assert_eq!(target("phase_lock_target_rq = nan"), Some(DEFAULT_PHASE_LOCK_TARGET_RQ));
 	}
 
 	fn config(max_packet_size: usize) -> VideoStreamConfig {

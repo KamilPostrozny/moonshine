@@ -62,6 +62,8 @@ enum InputEventType {
 	/// Which physical controller a gamepad is: its USB vendor and product ID, sent just before
 	/// its arrival.
 	ControllerIdentity = 0x55000080,
+	// 0x55000100 is a client's render queue report, which the control stream takes before the
+	// input handler (see `control::render_queue_lock`).
 }
 
 #[derive(Debug)]

@@ -14,6 +14,7 @@ use client::Client;
 use guests::{ConnectedGuest, ConnectedGuests, GuestLinks};
 pub use guests::{GuestJoin, GuestPermission};
 use owner::OwnerFeatures;
+use render_queue_lock::PhaseLockParams;
 
 use self::input::gamepad::GamepadConfig;
 pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
@@ -42,6 +43,7 @@ pub(crate) mod keyboard_layout;
 pub(crate) mod launch_curtain;
 mod owner;
 pub(crate) mod phase_lock;
+pub(crate) mod render_queue_lock;
 pub(crate) mod repeat_input;
 mod roaming;
 pub(crate) mod screen_change;
@@ -413,6 +415,9 @@ pub(crate) struct ControlStreamContext {
 	pub sandbox_root: Option<std::path::PathBuf>,
 	/// USB forwarding.
 	pub usb: Option<Arc<crate::usb::UsbHost>>,
+	/// How to lock the frames to the display of a client that reports its render queue; `None` when
+	/// that is off.
+	pub render_queue_lock: Option<PhaseLockParams>,
 }
 
 impl ControlStreamContext {
@@ -437,6 +442,7 @@ impl ControlStreamContext {
 				.map(|calibration| calibration.display_luminance()),
 			sandbox_root: None,
 			usb: None,
+			render_queue_lock: None,
 		}
 	}
 }
@@ -918,6 +924,13 @@ async fn run_control_loop(
 				};
 				tracing::trace!("Received control message: {control_message:?}");
 
+				// The client's telemetry, which only comes as an input event.
+				if let ControlMessage::InputData(event) = control_message
+					&& render_queue_lock::is_phase_lock_report(event)
+				{
+					features.render_queue_report(event);
+					continue;
+				}
 				let Some(control_message) = owner.handle(control_message).await else {
 					continue;
 				};

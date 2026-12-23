@@ -50,6 +50,11 @@ impl PipelineCounters {
 		self.sent.fetch_add(1, Ordering::Relaxed);
 	}
 
+	/// The encoded frames that went to the sender so far.
+	pub fn frames_sent(&self) -> u64 {
+		self.sent.load(Ordering::Relaxed)
+	}
+
 	fn counts(&self) -> [u64; 5] {
 		[
 			self.composited.load(Ordering::Relaxed),
